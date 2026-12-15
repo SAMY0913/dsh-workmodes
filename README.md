@@ -1,6 +1,9 @@
 # DSH Workmodes
 
-**English** | [简体中文](README.zh-CN.md)
+<p align="center">
+  <a href="README.md"><img src="https://img.shields.io/badge/English-README-blue?style=for-the-badge" alt="English"></a>
+  <a href="README.zh-CN.md"><img src="https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-README-red?style=for-the-badge" alt="简体中文"></a>
+</p>
 
 ![DSH NEXT](https://img.shields.io/badge/DSH%20NEXT-2.0.28-blue)
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933)
