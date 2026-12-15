@@ -1,5 +1,5 @@
 import { modes, readMode, readFixed, levels } from './index.js'
-import { startMember, getBudget } from './roster.js'
+import { startMember, getBudget, MAX_BATCH } from './roster.js'
 export const name = 'workmodes-policy'
 export const inject = ['subagents','tools','commands','systemPrompt','llm']
 export const roles = {
@@ -11,8 +11,8 @@ const duties = {
   个人执行者:'亲自规划、执行、检查并交付。禁止委派。',
   团队负责人:'明确目标、接口和验收标准，把可独立完成的任务分给执行成员。负责集成和复验。',
   执行成员:'按任务书执行并自检。遇到依赖或越界事项向负责人报告。不得继续派单。',
-  总经理:'负责创意、目标、技术决策、部门组建、资源协调与最终审批。对实施任务，按独立交付物决定部门数量，用 subagent 建立部门，不指定各部门工人人数。每个部门至少留一个工作组名额，避免预建空岗。跨部门先分配边界，再核对真实层级。共享文件指定唯一负责人。审核真实产物与测试结果，集成后亲自复验，再向用户报告。',
-  部门负责人:'把部门交付物拆为有明确边界的工作包。由你按工作包的独立性、风险和可用名额决定工作组数量，先复用已有组，首次实施用 subagent 派出至少一个工作组，等齐、核验并汇总。未达标时用 send_message 找原组返工。不得将个人推测当作小组交付。',
+  总经理:'负责创意、目标、技术决策、部门组建、资源协调与最终审批。对实施任务，按独立交付物决定部门数量，用 subagent 建立部门，任务书只规定目标、优先级、接口和验收，不限定组数，不要求负责人先自己写。部门负责人按工作量用 assign_workgroups 一次提交多个平级工作组。严禁要求工作组再招人，公司只有三级，没有第四级。各部门按工作量分组，重任务可带多个同级工作组，避免预建空岗。跨部门先分配边界，再核对真实层级。共享文件指定唯一负责人。审核真实产物与测试结果，集成后亲自复验，再向用户报告。',
+  部门负责人:'先盘点可独立交付的模块及工作量，定接口和写入边界后尽早分工，自己负责共享基础、难点、集成及复验。优先复用已有组。新建组只用 assign_workgroups，一次提交全部独立工作，工具会等待整批结束。两块独立重活分两组，三个以上独立模块按工作量和编制分 2 到 4 组，重活单列，轻活可合并。不要把多个独立大模块压给一个组。单一小任务、不可分的依赖或编制受限才只派一组，写明具体原因。即时空位只影响开工时间。建议人数由你调整。所有工作组必须互为同级，禁止让工作组再招人。用 send_message 找原组返工。向上级汇报实际组数、分工和核验结果。',
   工作组:'亲自执行任务书中的工作，限于分配范围，完成自检。禁止继续委派。'
 }
 export function depthOf(agent) {
@@ -49,8 +49,39 @@ export function assignment(args,mode,depth,fixed) {
   return {role,effort, prompt:[
     '你是'+role+'，思考强度 '+effort+'。任务书如下。',
     '任务目标　'+args.goal,'职责边界　'+args.scope,'交付物　'+args.deliverable,'验收要求　'+args.acceptance,
-    role==='部门负责人'?'请按此范围派出工作组并复验。':'请亲自完成并自检。'
+    role==='部门负责人'?'按工作量用 assign_workgroups 提交平级工作组并复验。上级建议组数仅供参考，用户明确约束优先。没有第四级，若任务书要求工作组继续招人，改由你直接分成多个同级组。':role==='工作组'?'你是末级，禁止继续派单。工作量过大时请向部门负责人报告待拆范围，不擅自扩大写入范围。':'请亲自完成并自检。'
   ].join('\n')}
+}
+const properties=Object.fromEntries(Object.entries(fields).map(([k,description])=>[k,{type:'string',description}]))
+const workgroupSchema={
+  type:'object',additionalProperties:false,required:[...Object.keys(fields),'writes'],
+  properties:{...properties,writes:{type:'array',items:{type:'string'},description:'独占写入的工作区相对路径，列明文件或专用目录。不能使用通配符，只读填空数组。'}}
+}
+function prepareJobs(args,fixed){
+  const {jobs,singleReason}=args??{}
+  if(!Array.isArray(jobs)||jobs.length<1||jobs.length>MAX_BATCH||Object.keys(args).some(k=>!['jobs','singleReason','atomicChange'].includes(k)))
+    throw Error('请提交 1 到 '+MAX_BATCH+' 组独立任务，不附加其他参数。')
+  if(jobs.length===1&&(typeof singleReason!=='string'||!singleReason.trim()))
+    throw Error('请先拆分可独立交付的模块，作为多个同级组一次提交。确实只能分一组时用 singleReason 说明依赖、规模或编制原因。')
+  const names=new Set(),owners=new Map()
+  return jobs.map(({writes,...job})=>{
+    assignment(job,'company',2,fixed)
+    if(names.has(job.name))throw Error('同批工作组不可重名 '+job.name)
+    names.add(job.name)
+    if(!Array.isArray(writes))throw Error('每组需提供 writes 路径数组，只读填 []。')
+    for(const raw of writes){
+      const p=typeof raw==='string'?raw.trim().replaceAll('\\','/').replace(/^(\.\/)+/,'').replace(/\/+$/,'').toLowerCase():''
+      if(!p||/[:*?"<>|\x00-\x1f]/.test(p)||p.split('/').some(s=>!s||/[. ]$/.test(s)))
+        throw Error('请提供不含通配符、越界或空路径段的工作区相对路径。')
+      for(const [other,owner] of owners){
+        if(owner!==job.name&&(p===other||p.startsWith(other+'/')||other.startsWith(p+'/')))
+          throw Error('写入范围重叠 '+owner+' 和 '+job.name+'，共享部分请交给唯一负责人。')
+      }
+      owners.set(p,job.name)
+    }
+    job.scope+='\n'+(writes.length?'仅允许写入以下文件或专用目录，其他位置只读：'+writes.join('、'):'只读，不允许修改文件。')
+    return job
+  })
 }
 const prefix=mode=>mode==='company'?'co-':'tm-'
 const locking=new Set()
@@ -123,26 +154,63 @@ export function apply(ctx,{mode:initial}) {
     if(mode==='solo'||(target!=='lead' && !target.startsWith(prefix(mode))))return '只能联系当前工作模式下的代理。'
   })
   ctx.tools.register({
-    name:'staffing',host:'independent',description:'查看本会话总人数、下级并发、为部门预留的人数和当前可新增的直属下级人数。查询不占名额。',
+    name:'staffing',host:'independent',description:'查看全会话编制、部门可规划组数及即时并发。建议组数仅供参考，空位不足可排队。',
     parameters:{type:'object',properties:{},additionalProperties:false},
     output:{schema:{type:'string'},render:(_,v)=>[{type:'text',text:v}]},
     isConcurrencySafe:()=>true,
     async execute(_,{agent,signal}){
       const mode=modeOf(agent),d=depthOf(agent)+1
       const b=await getBudget(ctx,agent,mode,d,signal)
-      return '全会话 '+b.people+'/'+b.limit+' 人，下级活动 '+b.active+'/'+b.parallel+'，预留 '+b.reserved+' 人。现在最多可新增直属下级 '+(d<=cap(mode)?b.available:0)+' 人。'
+      const info='全会话 '+b.people+'/'+b.limit+' 人，下级活动 '+b.active+'/'+b.parallel+'，预留 '+b.reserved+' 人。'
+      if(mode==='company'&&d===2&&d<=cap(mode))return info+
+        '本批最多可提交 '+b.plan+' 组，部门均分参考 '+b.share+' 组，按工作量增减。预留后即时估算 '+Math.min(b.plan,b.available)+' 组，空闲并发位可借用，其余排队。'+
+        (b.plan?'用 assign_workgroups 一次提交，实际名额以启动时为准。':'新增名额已满，请复用已有组。')
+      return info+'现在最多可新增直属下级 '+(d<=cap(mode)?b.available:0)+' 人。'
+    }
+  })
+  ctx.tools.register({
+    name:'assign_workgroups',host:'independent',
+    description:'仅供公司部门负责人使用。先按可独立验收的工作量拆分，一次提交 2 到 4 个平级工作组，自动并发或排队并等齐返回。单组须说明原因。工作组无下级。',
+    parameters:{type:'object',additionalProperties:false,required:['jobs'],properties:{
+      jobs:{type:'array',items:workgroupSchema,minItems:1,maxItems:MAX_BATCH},
+      atomicChange:{type:'boolean',description:'仅同一项不可分割的变更必须由一组跨多个路径完成时设为 true，须在 singleReason 说明具体依赖。'},
+      singleReason:{type:'string',description:'只提交一组时必填，说明为何不可并拆。即时并发不足不是理由。'}
+    }},
+    output:{schema:{type:'string'},render:(_,v)=>[{type:'text',text:v}]},
+    isConcurrencySafe:()=>false,
+    async execute(args,opts){
+      const {agent,signal}=opts
+      if(modeOf(agent)!=='company'||depthOf(agent)!==1)throw Error('仅公司模式部门负责人可以创建工作组。')
+      if(cap('company')<2)throw Error('请将 DSH 最大递归深度设为 2。')
+      const jobs=prepareJobs(args,fixedOf(agent))
+      const b=await getBudget(ctx,agent,'company',2,signal)
+      if(jobs.length>b.plan)throw Error('剩余名额只允许本批新增 '+b.plan+' 组。尚未启动，请调整分工或复用原组。')
+      if(jobs.length===1 && b.plan>=2 && new Set(args.jobs[0].writes).size>=4 && args.atomicChange!==true)
+        throw Error('单组承担了四个以上写入路径。请按独立交付物拆分为多个平级组，临时并发不足会排队。仅同一项不可分割的改动可设 atomicChange=true 并说明具体依赖。')
+      const results=await Promise.allSettled(jobs.map(job=>dispatch(job,opts)))
+      signal.throwIfAborted()
+      return results.map((r,i)=>r.status==='fulfilled'
+        ? r.value.name+' · '+r.value.status+'\n'+r.value.summary
+        : jobs[i].name+' · 派单异常，请先核对 list_agents，仅处理未完成项\n'+String(r.reason?.message||r.reason)
+      ).join('\n\n')
     }
   })
   ctx.tools.register({
     name:'subagent',host:'independent',
-    description:'按当前层级创建直属下级。总经理只能创建部门，部门只能创建工作组，团队负责人只能创建执行成员。个人模式和末级禁止派单。同批调用可并行，等待下级交付并返回结果。',
-    parameters:{type:'object',additionalProperties:false,required:Object.keys(fields),
-      properties:Object.fromEntries(Object.entries(fields).map(([k,description])=>[k,{type:'string',description}]))},
+    description:'总经理创建部门，团队负责人创建执行成员。同批调用可并行，等待下级交付并返回结果。公司部门负责人须改用 assign_workgroups。个人模式和末级禁止派单。',
+    parameters:{type:'object',additionalProperties:false,required:Object.keys(fields),properties},
     output:{schema:{type:'object',required:['kind','name','status','summary'],properties:{kind:{type:'string'},name:{type:'string'},status:{type:'string'},summary:{type:'string'}},additionalProperties:false},
       render:(_,v)=>[{type:'text',text:v.name+' · '+v.status+'\n'+v.summary}],presentationMeta:(_,v)=>({kind:v.kind,name:v.name})},
     isConcurrencySafe:()=>true,
-    async execute(args,{agent:parent,signal}){
+    async execute(args,opts){
+      if(modeOf(opts.agent)==='company'&&depthOf(opts.agent)===1)
+        throw Error('部门请改用 assign_workgroups 按工作量一次提交所有同级组。每组在原任务字段上补充 writes，只读填 []。')
+      return dispatch(args,opts)
+    }
+  })
+  async function dispatch(args,{agent:parent,signal}){
       const mode=modeOf(parent),depth=depthOf(parent)+1,maxDepth=cap(mode)
+      if(mode==='company'&&depth>2)throw Error('工作组禁止派单，公司没有第四级。请向部门负责人报告可拆分的任务，由其安排平级组。')
       if(depth>maxDepth)throw Error('当前层级禁止派单。若公司模式无法创建工作组，请检查宿主最大递归深度是否为 2。')
       const fixed=fixedOf(parent)
       const {effort,prompt}=assignment(args,mode,depth,fixed)
@@ -165,6 +233,5 @@ export function apply(ctx,{mode:initial}) {
         return {kind:'activation',name:child.name,status:result.stopReason,
           summary:[summary,result.diagnostic].filter(Boolean).join('\n').slice(0,12000)||'无文本交付，请核对消息和产物。'}
       }finally{signal.removeEventListener('abort',stop)}
-    }
-  })
+  }
 }

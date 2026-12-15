@@ -1,5 +1,6 @@
 // Count identities, including dormant agents, across all modes in one root conversation.
 export const MAX_PEOPLE=13
+export const MAX_BATCH=4
 const queues=new Map()
 const workers=new Map()
 export function budget(rows,capacity,mode,depth,parentId) {
@@ -18,7 +19,13 @@ export function budget(rows,capacity,mode,depth,parentId) {
   let available=Math.floor(Math.min(freeIds,freeSlots)/(manager?2:1))
   if(manager)available=Math.min(available,Math.floor(capacity.limit/2)-activeDepts.length)
   if(mode==='solo'||depth>(mode==='team'?1:2))available=0
-  return {canHire:freeIds>=(manager?2:1),people:rows.length+1,limit:MAX_PEOPLE,active:capacity.running,parallel:capacity.limit,
+  // Planning counts identities, not simultaneous tool calls. Hold one identity
+  // per other unstaffed department, but lend idle runtime slots to waiting work.
+  const worker=mode==='company'&&depth===2
+  const plan=worker?Math.max(0,Math.min(MAX_BATCH,freeIds)):0
+  const pool=MAX_PEOPLE-1-rows.filter(r=>r.depth!==2).length
+  const share=Math.min(plan,Math.floor(pool/Math.max(1,departments.length)))
+  return {plan,share,immediate:worker?Math.min(plan,slots):Math.max(0,available),canHire:freeIds>=(manager?2:1),people:rows.length+1,limit:MAX_PEOPLE,active:capacity.running,parallel:capacity.limit,
     available:Math.max(0,available),reserved:unstaffed.length}
 }
 export async function getBudget(ctx,parent,mode,depth,signal) {
@@ -42,8 +49,8 @@ async function admit(ctx,spec,mode,depth){
     const b=await getBudget(ctx,parent,mode,depth,signal)
     const isWorker=mode==='team'||depth===2
     const batch=workers.get(id)
-    if(!b.available && b.canHire && batch?.size)return {wait:Promise.race([...batch])}
-    if(!b.available)throw Error('名额已满或已为部门预留。全会话 '+b.people+'/'+b.limit+' 人，下级活动 '+b.active+'/'+b.parallel+'。优先用 send_message 复用原成员。仅并发不足时可分批执行。')
+    if(!b.immediate && b.canHire && batch?.size)return {wait:Promise.race([...batch])}
+    if(!b.immediate)throw Error('名额已满或已为部门预留。全会话 '+b.people+'/'+b.limit+' 人，下级活动 '+b.active+'/'+b.parallel+'。优先用 send_message 复用原成员。仅并发不足时可分批执行。')
     const child=await ctx.subagents.startActivation(spec)
     if(isWorker){
       const group=workers.get(id)??new Set()

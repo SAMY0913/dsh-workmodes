@@ -10,7 +10,7 @@ const sample=(mode,depth=0,limit=8,running=0)=>{
  apply({
    on:(k,f)=>events[k]=f,systemPrompt:{section:s=>x.prompt=s},
    commands:{register:c=>x.command=c.handler},
-   tools:{register:t=>x.tool=t,guard:f=>x.guard=f},
+   tools:{register:t=>{x[t.name]=t;x.tool=t},guard:f=>x.guard=f},
    subagents:{rootOf:()=>agent,listDescendants:async()=>Array.from({length:running},(_,i)=>({id:'dep'+i,activity:'running',depth:1,name:'co-'+i,hasChildren:false})),resolveMaxDepth:()=>2,capacityOf:()=>({running,limit}),
     startActivation:async req=>{calls.push(req);return {name:req.name,result:Promise.resolve({stopReason:'completed',output:[{type:'text',text:'42'}]})}}}
  },{mode})
@@ -41,8 +41,8 @@ test('派单必须包含完整的目标、范围、成果和验收，不能指�
 test('派单结构和回传逐级匹配',async()=>{
  for(const [mode,d,e] of [['company',0,'high'],['company',1,'low'],['team',0,'low']]){
   const v=sample(mode,d)
-  const result=await v.tool.execute(job,v)
-  assert.equal(result.summary,'42')
+  if(d===1)assert.match(await v.assign_workgroups.execute({jobs:[{...job,writes:[]}],singleReason:'只验一道算式'},v),/completed\n42/)
+  else assert.equal((await v.tool.execute(job,v)).summary,'42')
   assert.equal(v.calls[0].agentOptions.reasoningEffort,e)
   assert.equal(v.calls[0].delivery,'caller')
   for(const k of ['goal','scope','deliverable','acceptance'])assert(v.calls[0].prompt[0].text.includes(job[k]))
@@ -52,7 +52,7 @@ test('保留工作组名额，末级不占多余调度位',async()=>{
  const v=sample('company',0,4,2)
  await assert.rejects(v.tool.execute(job,v),/名额/)
  const worker=sample('company',1,4,0)
- await worker.tool.execute(job,worker)
+ await worker.assign_workgroups.execute({jobs:[{...job,writes:[]}],singleReason:'单项核对'},worker)
 })
 test('只允许空闲主代理切换，拒绝唤醒其他模式的旧代理',()=>{
  const v=sample('company')

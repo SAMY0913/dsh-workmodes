@@ -1,10 +1,11 @@
 import {randomUUID} from 'node:crypto'
 import {LlmAdapter,createUserMessage} from '@deepseek-ai/dsh-llm'
 import assert from 'node:assert/strict'
-export async function exercise(ctx){
+export async function exercise(ctx,count,sizes){
+  const adapter='lab-'+randomUUID(),sizeOf=new Map()
   const issued=new Set(),finished=[],errors=[]
   let agent,peak=0
-  ctx.llm.registerAdapter(['lab-stress'],new class extends LlmAdapter{
+  ctx.llm.registerAdapter([adapter],new class extends LlmAdapter{
     async resolveModel(provider,id){return {provider,id,name:id,reasoning:{efforts:['off','low','high','max'].map(id=>({id,name:id}))}}}
     async *stream(o){
       const s=JSON.stringify(o.messages)
@@ -14,16 +15,22 @@ export async function exercise(ctx){
       peak=Math.max(peak,ctx.subagents.capacityOf(agent).running)
       if(role!=='工作组'&&!issued.has(o.sessionId)){
         issued.add(o.sessionId)
-        for(let i=0;i<3;i++){
-          const name=(role==='总经理'?'dept':'crew')+i
-          yield {type:'tool-call-delta',index:i,name:'subagent',id:randomUUID(),argumentsDelta:JSON.stringify({
-            name,description:name,goal:'独立核对记录',scope:'只读',deliverable:'校验结果',acceptance:'复核 6×7=42'
-          })}
+        const task=name=>({name,description:name,goal:'独立核对记录',scope:'只读',deliverable:'校验结果',acceptance:'复核 6×7=42'})
+        const call=(index,name,args)=>({type:'tool-call-delta',index,name,id:randomUUID(),argumentsDelta:JSON.stringify(args)})
+        if(role==='总经理'){
+          sizeOf.set(o.sessionId,count)
+          for(let i=0;i<count;i++)yield call(i,'subagent',task('dept'+i))
+        }else{
+          if(!JSON.stringify(o.tools??[]).includes('assign_workgroups'))errors.push(['tools',Object.keys(o.tools??{}).slice(0,4)])
+          const n=sizes[sizeOf.size-1]
+          sizeOf.set(o.sessionId,n)
+          const jobs=Array.from({length:n},(_,i)=>({...task('crew'+i),writes:[]}))
+          yield call(0,'assign_workgroups',{jobs,...(n===1?{singleReason:'单项核验'}:{})})
         }
         yield {type:'finish',reason:{kind:'tool-calls'}}
       }else{
         if(role==='工作组')await new Promise(r=>setTimeout(r,400))
-        else if((s.match(/ · completed/g)||[]).length<3)errors.push([role,s.slice(-540)])
+        else if((s.match(/ · completed/g)||[]).length<sizeOf.get(o.sessionId))errors.push([role,s.slice(-540)])
         finished.push(role)
         yield {type:'text-delta',index:0,text:'已复核 42'}
         yield {type:'finish',reason:{kind:'stop'}}
@@ -31,7 +38,7 @@ export async function exercise(ctx){
     }
   })
   const preset='wm-company'
-  agent=(await ctx.agents.create({sessionId:randomUUID(),setup:async c=>{await ctx.agentPresets.mount(c,preset)},meta:{agentPreset:preset,cwd:process.cwd()},agentOptions:{provider:'lab-stress',model:'deepseek-flash',reasoningEffort:'max'}})).agent
+  agent=(await ctx.agents.create({sessionId:randomUUID(),setup:async c=>{await ctx.agentPresets.mount(c,preset)},meta:{agentPreset:preset,cwd:process.cwd()},agentOptions:{provider:adapter,model:'deepseek-flash',reasoningEffort:'max'}})).agent
   const signal=AbortSignal.timeout(60000)
   const reply=await ctx.commands.execute(agent,'/workmode lock high low off',[],signal)
   assert.equal(reply.result.kind,'success')
@@ -39,10 +46,11 @@ export async function exercise(ctx){
   const timeout=setTimeout(()=>{agent.cancel();console.error('stress timeout')},55000)
   try{await agent.whenIdle()}finally{clearTimeout(timeout)}
   const rows=await ctx.subagents.listDescendants(agent.id,signal)
-  console.log('STRESS', {peak,people:rows.length+1,finished:finished.length,errors})
+  console.log('STRESS', {sizes,peak,people:rows.length+1,finished:finished.length,errors})
   assert.deepEqual(errors,[])
-  assert.equal(rows.filter(r=>r.depth===1).length,3)
-  assert.equal(rows.filter(r=>r.depth===2).length,9)
+  assert.equal(rows.filter(r=>r.depth===1).length,count)
+  assert.equal(rows.filter(r=>r.depth===2).length,12-count)
+  assert.deepEqual(rows.filter(r=>r.depth===1).map(d=>rows.filter(r=>r.parentId===d.id).length).sort(),[...sizes].sort())
   assert(peak<=8 && peak>=2)
   assert.equal(finished.length,13)
   const tool=agent.ctx.tools.getAll(agent).find(t=>t.name==='subagent')

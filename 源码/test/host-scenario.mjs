@@ -12,7 +12,7 @@ class Local extends LlmAdapter{
    console.log('MODEL',role,effort)
    const call=['总经理','部门负责人','团队负责人'].includes(role)&&!trace.some(x=>x.role===role)
    trace.push({role,effort,received:s.includes('completed') && s.includes('完成 42')})
-   if(call)yield {type:'tool-call-delta',index:0,name:'subagent',id:randomUUID(),argumentsDelta:JSON.stringify({...args,...role==='部门负责人'?{name:'calc',description:'复算组'}:{}})}
+   if(call)yield {type:'tool-call-delta',index:0,name:role==='部门负责人'?'assign_workgroups':'subagent',id:randomUUID(),argumentsDelta:JSON.stringify(role==='部门负责人'?{jobs:[{...args,name:'calc',description:'复算组',writes:[]}],singleReason:'单项算式'}:args)}
    else yield {type:'text-delta',index:0,text:'完成 42'}
    yield {type:'finish',reason:{kind:call?'tool-calls':'stop'}}
  }
@@ -50,7 +50,10 @@ export async function run(ctx){
  assert.equal(trace.at(-1).role,undefined)
  assert.equal(trace.at(-1).effort,'low')
  assert.equal(ctx.agentPresets.defaultId,'standard')
- await (await import('./stress.mjs')).exercise(ctx)
+ const {exercise}=await import('./stress.mjs')
+ await exercise(ctx,4,[2,2,2,2])
+ await exercise(ctx,3,[3,3,3])
+ await exercise(ctx,4,[3,2,1,2])
  console.log('INTEGRATION PASS: verified isolated standard preset, root and both child depths, effort, delivery, team and solo switches')
 }
 

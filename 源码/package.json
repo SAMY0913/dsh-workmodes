@@ -1,6 +1,6 @@
 {
   "name": "dsh-workmodes",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "工作模式 · 个人、团队和公司三级代理调度",
   "type": "module",
   "private": true,
