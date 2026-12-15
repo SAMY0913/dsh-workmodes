@@ -25,7 +25,10 @@ const manifest=path.join(profile,'package.json')
 const read=file=>fs.readFileSync(file,'utf8')
 const before=read(manifest),data=JSON.parse(before)
 if(data.name!=='dsh-profile-desktop'||!Array.isArray(data.dsh.profile.bundles))throw Error('Unrecognized profile')
-if(data.dependencies[name]||data.dsh.profile.bundles.includes(name)||fs.existsSync(dest)||fs.existsSync(link)){console.log("已检测到现有安装记录，未覆盖任何文件。");process.exit(0)}
+if(data.dependencies[name]||data.dsh.profile.bundles.includes(name)||fs.existsSync(dest)||fs.existsSync(link)){
+  await import('./upgrade.mjs')
+  process.exit(0)
+}
 const files=JSON.parse(read(path.join(source,'package.json'))).files
 const changes=new Map()
 for(const rel of ['pnpm-lock.yaml','node_modules/.pnpm/lock.yaml']){

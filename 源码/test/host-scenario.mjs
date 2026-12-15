@@ -24,6 +24,9 @@ export async function run(ctx){
  const signal=AbortSignal.timeout(18000)
  const command=async line=>(await ctx.commands.execute(agent,'/workmode '+line,[],signal)).result
  console.log(await command('团队'),await command('公司'))
+ assert.equal((await command('lock low high low')).kind,'success')
+ assert.equal((await command('lock high high high')).kind,'error')
+ assert.match((await command('')).text,/总经理 low/)
  agent.followup(createUserMessage({content:[{type:'text',text:'测试派单'}],source:{kind:'user'}}))
  for(let i=0;i<120;i++){await agent.whenIdle();await new Promise(r=>setTimeout(r,45));if(!ctx.subagents.capacityOf(agent).running && agent.status==='idle')break}
  console.log('ACTUAL',trace)
@@ -38,7 +41,7 @@ export async function run(ctx){
    await agent.whenIdle()
    assert.deepEqual(trace.slice(start).map(x=>x.role),order)
  }
- for(const {role,effort} of trace)assert.equal(effort,['工作组','执行成员'].includes(role)?'low':'high')
+ for(const {role,effort} of trace)assert.equal(effort,['部门负责人','执行成员'].includes(role)?'high':'low')
  const {agent:standard}=await ctx.agents.create({sessionId:randomUUID(),setup:async c=>{await ctx.agentPresets.mount(c,'standard')},meta:{agentPreset:'standard',cwd:process.cwd()},agentOptions:{provider:'lab',model:'deepseek-flash',reasoningEffort:'low'}})
  assert.equal(await ctx.commands.execute(standard,'/workmode company',[],signal),undefined)
  assert(standard.ctx.tools.getAll(standard).some(x=>x.name==='subagent_fork'))
@@ -47,6 +50,7 @@ export async function run(ctx){
  assert.equal(trace.at(-1).role,undefined)
  assert.equal(trace.at(-1).effort,'low')
  assert.equal(ctx.agentPresets.defaultId,'standard')
+ await (await import('./stress.mjs')).exercise(ctx)
  console.log('INTEGRATION PASS: verified isolated standard preset, root and both child depths, effort, delivery, team and solo switches')
 }
 

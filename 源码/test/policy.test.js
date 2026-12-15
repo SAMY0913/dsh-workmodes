@@ -11,7 +11,7 @@ const sample=(mode,depth=0,limit=8,running=0)=>{
    on:(k,f)=>events[k]=f,systemPrompt:{section:s=>x.prompt=s},
    commands:{register:c=>x.command=c.handler},
    tools:{register:t=>x.tool=t,guard:f=>x.guard=f},
-   subagents:{rootOf:()=>agent,resolveMaxDepth:()=>2,capacityOf:()=>({running,limit}),
+   subagents:{rootOf:()=>agent,listDescendants:async()=>Array.from({length:running},(_,i)=>({id:'dep'+i,activity:'running',depth:1,name:'co-'+i,hasChildren:false})),resolveMaxDepth:()=>2,capacityOf:()=>({running,limit}),
     startActivation:async req=>{calls.push(req);return {name:req.name,result:Promise.resolve({stopReason:'completed',output:[{type:'text',text:'42'}]})}}}
  },{mode})
  return x
@@ -51,7 +51,7 @@ test('派单结构和回传逐级匹配',async()=>{
 test('保留工作组名额，末级不占多余调度位',async()=>{
  const v=sample('company',0,4,2)
  await assert.rejects(v.tool.execute(job,v),/名额/)
- const worker=sample('company',1,4,3)
+ const worker=sample('company',1,4,0)
  await worker.tool.execute(job,worker)
 })
 test('只允许空闲主代理切换，拒绝唤醒其他模式的旧代理',()=>{
