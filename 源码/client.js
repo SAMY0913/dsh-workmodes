@@ -62,40 +62,68 @@ window.__ModuleLoader__.load({
     .wm-choices button[aria-pressed=true]{background:var(--dsw-alias-bg-layer-1,Canvas);color:var(--wm-blue);font-weight:600;box-shadow:0 1px 3px #0002}
     .wm-warning{font-size:12px;color:var(--dsw-alias-state-error-primary,#b85d25);margin:8px 0}
     .wm-fixed{display:flex;align-items:center;gap:5px;color:var(--wm-sub);font-size:12px;padding:3px 0}
-    .wm-people{display:grid;grid-template-columns:repeat(13,1fr);gap:3px;margin:7px 0}
+    .wm-panel .wm-plan-btn{font-weight:500;color:var(--wm-blue);background:var(--wm-tint);padding:3px 8px}
+    .wm-plan-btn:disabled{opacity:.5;cursor:default}
+    .wm-panel .wm-range{display:block;width:100%;accent-color:var(--wm-blue);margin:12px 0;cursor:pointer}
+    .wm-panel .wm-request{border-radius:11px;padding:11px;background:var(--wm-tint);font-size:12px;overflow-wrap:anywhere;margin-bottom:10px}
+    .wm-seat .wm-badge{background:#e68031;color:white;border-radius:8px;font-size:11px;padding:1px 5px;display:inline-block}
+    .wm-people{display:grid;gap:3px;margin:7px 0}
     .wm-people i{height:4px;border-radius:4px;background:var(--wm-line)}
     .wm-people i[data-used=true]{background:var(--wm-blue)}
+    .wm-people i[data-reserved=true]{background:color-mix(in srgb,var(--wm-blue) 35%,transparent)}
+    .wm-past summary{cursor:pointer;font-size:12px;color:var(--wm-sub);padding:6px 0}
+    .wm-past .wm-history{max-height:170px;overflow:auto;padding-right:4px}
+    .wm-past .wm-row{color:var(--wm-sub)}
     @media(max-width:540px){.wm-seat span,.wm-seat svg:last-child{display:none}.wm-panel{padding:12px}}
     `
-    function Seat({sessionId,useSessions,execute,refresh}){
+    function Seat({sessionId,useSessions,useSessionStatus,execute,refresh}){
       const preset=useSessions(s=>s.byId[sessionId]?.projectionValues?.agentPreset)
       const origin=useSessions(s=>s.byId[sessionId]?.origin)
       if(typeof preset!=='string'||!Object.hasOwn(modes,preset.slice(3))||!preset.startsWith('wm-')||origin==='subagent')return null
-      return h(Control,{key:sessionId,sessionId,useSessions,execute,refresh,initial:preset.slice(3)})
+      return h(Control,{key:sessionId,sessionId,useSessions,useSessionStatus,execute,refresh,initial:preset.slice(3)})
     }
-    function Control({sessionId:id,useSessions,execute,refresh,initial}){
+    function Control({sessionId:id,useSessions,useSessionStatus,execute,refresh,initial}){
       const [open,setOpen]=R.useState(false),[busy,setBusy]=R.useState(false),[error,setError]=R.useState('')
       const [draft,setDraft]=R.useState(null),[confirm,setConfirm]=R.useState(false)
       const fixed=useSessions(s=>s.byId[id]?.projectionValues?.workmodesLevels)
       const details=useSessions(s=>s.projectionsBySession?.[id]?.values?.workmodesLevels)
       const chosen=fixed||details
+      const planA=useSessions(s=>s.byId[id]?.projectionValues?.workmodesPlan)
+      const planB=useSessions(s=>s.projectionsBySession?.[id]?.values?.workmodesPlan)
+      const plan=planA||planB||{limit:12,parallel:8,watch:true}
+      const [config,setConfig]=R.useState(null),[approval,setApproval]=R.useState(''),[now,setNow]=R.useState(Date.now)
+      const ticket=plan.ticket?.expires>now?plan.ticket:null
+      R.useEffect(()=>{
+        if(!plan.ticket)return
+        setNow(Date.now())
+        const timer=setInterval(()=>setNow(Date.now()),1000)
+        return ()=>clearInterval(timer)
+      },[plan.ticket?.id])
       const button=R.useRef(null),panel=R.useRef(null)
       const saved=useSessions(s=>s.byId[id]?.projectionValues?.workmodesV1)
       const detailed=useSessions(s=>s.projectionsBySession?.[id]?.values?.workmodesV1)
       const mode=saved||detailed||initial, current=modes[mode]||modes[initial]
-      const running=useSessions(s=>s.byId[id]?.running===true)
+      const statuses=useSessionStatus?.(s=>s)
+      const rootRunning=useSessions(s=>s.byId[id]?.running===true)
+      const running=statuses?.get?.(id)?.running??rootRunning
       const projections=useSessions(s=>open?s.projectionsBySession:null)
       const summaries=useSessions(s=>open?s.byId:null)
       const tree=[]
       const children=parent=>projections?.[parent]?.values?.subagentCatalog||[]
       for(const first of children(id)){
-        if(mode==='solo'||!first.name?.startsWith(mode==='company'?'co-':'tm-'))continue
+        if(mode==='solo'||!(mode==='company'&&first.name==='wm-watch')&&!first.name?.startsWith(mode==='company'?'co-':'tm-'))continue
         tree.push([first,1])
         if(mode==='company')for(const child of children(first.id))tree.push([child,2])
       }
-      const all=children(id),count=1+all.reduce((n,a)=>n+1+children(a.id).length,0)
+      const all=children(id)
       const missing=all.some(a=>a.name?.startsWith('co-')&&!projections?.[a.id]?.values?.subagentCatalog)
-      const active=tree.filter(([a])=>summaries?.[a.id]?.running).length
+      const working=([a])=>statuses?.get?.(a.id)?.running??summaries?.[a.id]?.running??false
+      const live=tree.filter(working),active=live.length
+      const monitorReserved=mode==='company'&&plan.watch&&!live.some(([a])=>a.name==='wm-watch')
+      const past=tree.filter(entry=>!working(entry)&&!(monitorReserved&&entry[0].name==='wm-watch'))
+      const member=([a,d])=>h('div',{className:'wm-row',key:a.id,style:{marginLeft:16*(d-1)}},
+        h('span',{className:'wm-dot','data-idle':!working([a])}),h('span',{className:'wm-note',style:{flex:1,color:'inherit'},title:a.name},a.label||a.name),
+        h('span',{className:'wm-note'},working([a])?'工作中':'已释放'))
       const locked=running||active>0
       const update=()=>refresh(id).catch(()=>setError('暂时无法刷新组织结构。'))
       R.useEffect(()=>{if(open)update()},[open,id])
@@ -147,25 +175,59 @@ window.__ModuleLoader__.load({
           h('div',{className:'wm-muted'},'锁定后，切换模式、返工和重开本对话均保留这三个档位。改档需新建对话。'),
           h('button',{className:'wm-save',type:'button',disabled:busy||locked,onClick:save},icon('lock',14),confirm?'确认锁定 · '+draft.map(pretty).join(' / '):'锁定本对话档位')))
       const label=current.label+'模式'
-      const seat=h('button',{type:'button',className:'wm-seat',ref:button,title:'工作模式 · '+label,'aria-label':'工作模式 · '+label,'aria-expanded':open,'aria-haspopup':'dialog',onClick:()=>{setError('');setDraft(null);setConfirm(false);setOpen(!open)}},icon(mode),h('span',null,current.label),icon('down',12))
+      const action=async(key,needsConfirm=false)=>{
+        if(busy)return
+        if(needsConfirm&&approval!==key){setApproval(key);return}
+        setBusy(true);setError('')
+        try{await execute(id,key+(needsConfirm?' confirm':''));await refresh(id);setConfig(null)}
+        catch(e){setError(e.message||'更新失败')}
+        finally{setApproval('');setBusy(false)}
+      }
+      const edit=changes=>{setApproval('');setConfig({...config,...changes})}
+      const vote=n=>{
+        const key='vote '+ticket.id+' '+n,high=n>0&&plan.limit+n>20
+        return h('button',{className:n?'wm-plan-btn':'',key:n,type:'button',disabled:busy,onClick:()=>action(key,high)},
+          !n?'维持上限':approval===key?'确认至 '+(plan.limit+n)+' 名':'批准 +'+n)
+      }
+      const request=ticket&&h('div',{className:'wm-request',role:'status'},
+        h('b',null,'申请扩编　'+plan.limit+' → '+(plan.limit+ticket.extra)+' 名'),
+        h('div',{style:{marginTop:4}},ticket.reason),
+        h('div',{className:'wm-warning'},(plan.limit+ticket.extra>20?'超过 20 名，需再次确认。':'')+'将增加 Token 消耗。'),
+        h('div',{className:'wm-row',style:{flexWrap:'wrap',gap:4}},vote(0),ticket.extra>1&&vote(1),vote(ticket.extra)),
+        h('div',{className:'wm-muted'},'剩余 '+Math.ceil((ticket.expires-now)/1000)+' 秒，超时维持上限。'))
+      const teamConfig=config&&h('div',{className:'wm-options'},
+        h('div',{className:'wm-head'},'子代理上限 · '+config.limit+' 名',h('button',{type:'button',disabled:busy,onClick:()=>setConfig(null)},'取消')),
+        h('div',{className:'wm-choices'},...[5,12,16,20,25].map(n=>h('button',{type:'button',key:n,'aria-pressed':config.limit===n,onClick:()=>edit({limit:n})},n+' 名'))),
+        h('input',{className:'wm-range',type:'range',min:5,max:25,step:1,value:config.limit,'aria-label':'子代理上限',onChange:e=>edit({limit:Number(e.target.value)})}),
+        h('div',{className:'wm-tier'},h('span',null,'并发上限'),h('div',{className:'wm-choices'},...[8,10,12].map(n=>h('button',{key:n,type:'button','aria-pressed':config.parallel===n,onClick:()=>edit({parallel:n})},n)))),
+        h('div',{className:'wm-tier'},h('span',null,'公司监工'),h('div',{className:'wm-choices'},...[true,false].map(v=>h('button',{type:'button',key:String(v),'aria-pressed':config.watch===v,onClick:()=>edit({watch:v})},v?'按需唤醒':'关闭')))),
+        h('div',{className:'wm-muted'},'不含主代理，完工自动释放，排队任务占位。'+(config.watch?'公司模式保留 1 名监工，沿用二级档位，每分钟本地巡检。':'')+'实际并发受 DSH 设置限制。'),
+        config.limit>20&&h('div',{className:'wm-warning'},'高消耗 · 超过 20 名将增加 Token 用量，不保证提速。'+(approval?'确实需要更多代理吗？':'')),
+        h('button',{type:'button',className:'wm-save',disabled:busy||locked,onClick:()=>action('plan '+config.limit+' '+config.parallel+' '+(config.watch?'on':'off'),config.limit>20)},approval?'确认启用 '+config.limit+' 名':'保存本对话设置'))
+      const summary=h('div',{className:'wm-live'},
+        h('div',{className:'wm-top',style:{marginTop:5}},h('span',null,'工作中 · '+(missing?'至少 ':'')+active+' / '+plan.limit+' 名'),
+        h('button',{type:'button',className:'wm-plan-btn',disabled:busy||locked||!!ticket,onClick:()=>{setApproval('');setConfig({...plan})}},icon('tune',13),'人数与监工')),
+        h('div',{className:'wm-people',style:{gridTemplateColumns:'repeat('+plan.limit+',1fr)'},'aria-hidden':true},...Array.from({length:plan.limit},(_,i)=>h('i',{key:i,'data-used':i<active,'data-reserved':monitorReserved&&i===active}))),
+        h('div',{className:'wm-muted'},'并发上限 '+Math.min(plan.parallel,plan.host||plan.parallel)+(plan.host&&plan.host<plan.parallel?'（DSH 限制，已选 '+plan.parallel+'）':plan.host?'':'（受 DSH 限制）'),
+        mode==='company'?(plan.watch?(monitorReserved?' · 监工预留 1 名':' · 监工工作中'):' · 监工已关闭'):'',' · 完工自动释放'))
+
+      const seat=h('button',{type:'button',className:'wm-seat',ref:button,title:'工作模式 · '+label,'aria-label':'工作模式 · '+label,'aria-expanded':open,'aria-haspopup':'dialog',onClick:()=>{setError('');setDraft(null);setConfig(null);setApproval('');setConfirm(false);setOpen(!open)}},icon(mode),h('span',null,current.label),ticket&&h('span',{className:'wm-badge'},'扩编待确认'),icon('down',12))
       const box=open&&h('section',{ref:panel,role:'dialog','aria-label':'工作模式',className:'wm-panel'},
         h('div',{className:'wm-head'},'工作模式',h('button',{type:'button','aria-label':'关闭',onClick:()=>{setOpen(false);button.current.focus()}},icon('close'))),
-        h('div',{className:'wm-track'},...Object.entries(modes).map(([key,m])=>h('button',{type:'button',key,title:m.tip,'aria-pressed':key===mode,disabled:busy||!!draft||locked&&key!==mode,onClick:()=>pick(key)},icon(key,17),m.label))),
-        h('div',{className:'wm-top'},h('span',null,current.tip),h('span',null,chosen?'已锁定档位':draft?'设置预览':'当前档位')),
-        h('div',null,...current.roles.map((role,i)=>h('div',{className:'wm-row',key:role,'data-depth':i||undefined,style:{marginLeft:i*28}},
+        request,
+        h('div',{className:'wm-track'},...Object.entries(modes).map(([key,m])=>h('button',{type:'button',key,title:m.tip,'aria-pressed':key===mode,disabled:busy||!!draft||!!config||locked&&key!==mode,onClick:()=>pick(key)},icon(key,17),m.label))),
+        !config&&!ticket&&h('div',{className:'wm-top'},h('span',null,current.tip),h('span',null,chosen?'已锁定档位':draft?'设置预览':'当前档位')),
+        !config&&!ticket&&h('div',null,...current.roles.map((role,i)=>h('div',{className:'wm-row',key:role,'data-depth':i||undefined,style:{marginLeft:i*28}},
           h('div',{className:'wm-symbol'},icon(['solo','team','company'][current.roles.length-1-i])),
           h('div',{className:'wm-main'},role,h('div',{className:'wm-note'},current.jobs[i])),
           h('span',{className:'wm-tag'},pretty((draft||efforts)[i]))))),
-        options,
-        !draft&&h('div',{className:'wm-live'},
-          h('div',{className:'wm-top',style:{marginTop:5}},h('span',null,'全会话人数 · 含主代理'),h('span',null,(missing?'至少 ':'')+count+' / 13')),
-          h('div',{className:'wm-people','aria-hidden':true},...Array.from({length:13},(_,i)=>h('i',{key:i,'data-used':i<count}))),
-          h('div',{className:'wm-muted'},mode==='company'?'总经理定部门数，部门负责人定工作组数。':mode==='team'?'团队负责人按任务决定成员数。':'当前模式独立执行。',count>=13?'名额已满，请复用已有成员。':'各模式共享名额。')),
-        !draft&&tree.length>0&&h('div',{className:'wm-live'},
-          h('div',{className:'wm-top',style:{marginTop:2}},h('span',null,'当前模式下级 · '+tree.length+' 人'+(active?'，'+active+' 人工作中':'')),h('button',{type:'button',title:'刷新成员','aria-label':'刷新成员',onClick:update},icon('refresh',14))),
-          ...tree.map(([a,d])=>h('div',{className:'wm-row',key:a.id,style:{marginLeft:16*(d-1)}},
-            h('span',{className:'wm-dot','data-idle':!summaries[a.id]?.running}),h('span',{className:'wm-note',style:{flex:1,color:'inherit'},title:a.name},a.label||a.name),
-            h('span',{className:'wm-note'},summaries[a.id]?.running?'工作中':'空闲')))),
+        !config&&!ticket&&options,
+        !ticket&&(config?teamConfig:!draft&&summary),
+        !config&&!ticket&&!draft&&tree.length>0&&h('div',{className:'wm-live'},
+          h('div',{className:'wm-top',style:{marginTop:2}},h('span',null,active?'当前分工 · 排队任务另占名额':'当前没有下级在执行任务'),h('button',{type:'button',title:'刷新成员','aria-label':'刷新成员',onClick:update},icon('refresh',14))),
+          ...live.map(member),
+          past.length>0&&h('details',{className:'wm-past'},h('summary',null,'历史成员 · '+past.length+' 名 · 不占名额'),
+            h('div',{className:'wm-history'},...past.map(member)))),
         h('div',{className:'wm-foot','aria-live':'polite'},h('span',{className:'wm-dot'}),busy?'正在保存…':locked?'正在执行任务，结束后可以切换':label+' · 仅当前对话生效'),
         error&&h('p',{className:'wm-errors',role:'alert'},error))
       return h(R.Fragment,null,h('style',null,css),seat,open&&portal(box,button.current.ownerDocument.body))

@@ -70,7 +70,7 @@ test('整批预检，重名、写入冲突、越界、非法档位和超额均�
   await assert.rejects(x.batch(bad))
  }
  assert.equal(x.calls.length,0)
- x.rows.push(...Array.from({length:4},(_,i)=>({id:'w'+i,parentId:'d1',depth:2,activity:'inactive'})))
+ x.rows.push(...Array.from({length:4},(_,i)=>({id:'w'+i,parentId:'d1',depth:2,activity:'running'})))
  await assert.rejects(x.batch(rooms),/名额/)
  assert.equal(x.calls.length,0)
 })
@@ -84,4 +84,19 @@ test('仅剩一个并发位也能排多组，失败单列，取消停止后续�
  setTimeout(()=>y.control.abort(),2)
  await assert.rejects(active,{name:'AbortError'})
  assert.equal(y.calls.length,1)
+})
+test('监工介入后补派不能与运行中的原批次争写',async()=>{
+ const x=lab()
+ const first=x.batch(rooms)
+ await assert.rejects(x.batch([job('helper',['src/shell.js'])],{singleReason:'协助'}),/进行中/)
+ await first
+})
+test('三阶段接力复用同一批名额，监工与其他在职部门仍有保留',async()=>{
+ const x=lab()
+ for(let phase=1;phase<=3;phase++){
+   const result=await x.batch(rooms.map(j=>({...j,name:j.name+phase})))
+   assert.equal(result.match(/ · completed/g).length,3)
+   assert.match(await x.staff(),/本批最多可提交 4 组/)
+ }
+ assert.equal(x.calls.length,9)
 })

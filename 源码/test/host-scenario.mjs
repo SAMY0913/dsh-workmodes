@@ -51,9 +51,10 @@ export async function run(ctx){
  assert.equal(trace.at(-1).effort,'low')
  assert.equal(ctx.agentPresets.defaultId,'standard')
  const {exercise}=await import('./stress.mjs')
- await exercise(ctx,4,[2,2,2,2])
+ await exercise(ctx,4,[2,2,2,2],2)
  await exercise(ctx,3,[3,3,3])
  await exercise(ctx,4,[3,2,1,2])
+ await (await import('./supervisor.mjs')).inspect(ctx)
+ await (await import('./capacity.mjs')).capacity(ctx)
  console.log('INTEGRATION PASS: verified isolated standard preset, root and both child depths, effort, delivery, team and solo switches')
 }
-

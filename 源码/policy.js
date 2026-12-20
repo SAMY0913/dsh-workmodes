@@ -1,5 +1,8 @@
 import { modes, readMode, readFixed, levels } from './index.js'
-import { startMember, getBudget, MAX_BATCH } from './roster.js'
+import {readPlan} from './index.js'
+import { startMember, getBudget, MAX_BATCH, deliver, wakeQueue, beginDispatchStep } from './roster.js'
+import {configure,requestStaff} from './limits.js'
+import {patrol,track,advanced,isWatcher,attachDrain,monitor,report,watchPrompt,alertParent,hold,collect} from './supervision.js'
 export const name = 'workmodes-policy'
 export const inject = ['subagents','tools','commands','systemPrompt','llm']
 export const roles = {
@@ -29,7 +32,7 @@ export function guidance(mode,depth,fixed) {
     modes[mode]+'模式 · '+roles[mode].join(' → ')+'。你的身份是'+role+'，固定思考强度 '+effort+'。',
     duties[role],
     depth?'以直属上级的任务书为目标。交付时向直属上级发送成果位置、执行证据、验收结论、未决风险。':'以用户最新授权的任务为目标。仅咨询时直接讨论。只有用户决定重大取舍、外发、付费及不可逆操作。内部审批只负责质量。',
-    depth<roles[mode].length-1?'全会话含主代理最多 13 人，休眠成员和其他模式的成员也占编制。先用 staffing 查看剩余名额，再查 list_agents 复用成员。独立工作同批派发，按需设岗。超过编制时用 send_message 复用已有下级或亲自完成。回执的 completed 只表示运行结束；核对产物与证据后才能认定验收通过。优先保证各部门都有执行人员。派单工具会等到下级交付才返回，禁止轮询。收齐并验证之前不能宣称完成。派单失败需报告具体原因。':'',
+    depth<roles[mode].length-1?'下级上限由用户设定，详见 staffing。出现巡检建议时处理后调用 wait_staff 等待原批次，避免重复派发。部门确需跨部门协助或扩编时用 send_message 联系 lead，明确写出“跨部门”或“扩编”。仅总经理或团队负责人可用 request_staff 申请，未经用户批准不得超额。只计算当下在岗和排队的下级。完工即归还名额。历史成员可用 send_message 唤醒，唤醒重新占位。先用 staffing 查看剩余名额，再查 list_agents。原任务返工优先叫回旧组，不同任务可新建同名组，名称冲突时按回执中的实际名称联系。独立工作同批派发，按需设岗。满员时先等交付，确需增加同时在岗人数再申请扩编。回执的 completed 只表示运行结束；核对产物与证据后才能认定验收通过。优先保证各部门都有执行人员。派单工具会等到下级交付才返回，禁止轮询。收齐并验证之前不能宣称完成。派单失败需报告具体原因。':'',
     '不要用其他工具、脚本或新会话绕过委派限制。新指令与既有工作冲突时先报告。'
   ].filter(Boolean).join('\n')
 }
@@ -57,13 +60,14 @@ const workgroupSchema={
   type:'object',additionalProperties:false,required:[...Object.keys(fields),'writes'],
   properties:{...properties,writes:{type:'array',items:{type:'string'},description:'独占写入的工作区相对路径，列明文件或专用目录。不能使用通配符，只读填空数组。'}}
 }
-function prepareJobs(args,fixed){
+const activePaths=new WeakMap()
+function prepareJobs(args,fixed,owners){
   const {jobs,singleReason}=args??{}
   if(!Array.isArray(jobs)||jobs.length<1||jobs.length>MAX_BATCH||Object.keys(args).some(k=>!['jobs','singleReason','atomicChange'].includes(k)))
     throw Error('请提交 1 到 '+MAX_BATCH+' 组独立任务，不附加其他参数。')
   if(jobs.length===1&&(typeof singleReason!=='string'||!singleReason.trim()))
     throw Error('请先拆分可独立交付的模块，作为多个同级组一次提交。确实只能分一组时用 singleReason 说明依赖、规模或编制原因。')
-  const names=new Set(),owners=new Map()
+  const names=new Set()
   return jobs.map(({writes,...job})=>{
     assignment(job,'company',2,fixed)
     if(names.has(job.name))throw Error('同批工作组不可重名 '+job.name)
@@ -108,6 +112,15 @@ async function lockLevels(ctx,agent,picks,signal){
 }
 export function apply(ctx,{mode:initial}) {
   if(!Object.hasOwn(roles,initial))throw Error('工作模式未配置')
+  attachDrain(ctx)
+  ctx.on('subagent/end',()=>wakeQueue())
+  ctx.on('tools/execute',async(exec,next)=>{
+    if(exec.name!=='send_message'||!exec.agent)return next()
+    const result=await deliver(ctx,exec,next,modeOf(exec.agent))
+    if(exec.arguments.agent==='lead'&&depthOf(exec.agent)===1&&/扩编|跨部门/.test(exec.arguments.message))
+      alertParent(ctx.subagents.rootOf(exec.agent),'部门申请协调，请查阅消息。确需扩编时用 request_staff。')
+    return result
+  })
   const modeOf=agent=>readMode(ctx.subagents.rootOf(agent).session,initial)
   const fixedOf=agent=>readFixed(ctx.subagents.rootOf(agent).session)
   const cap=mode=>Math.min(roles[mode].length-1,ctx.subagents.resolveMaxDepth())
@@ -117,9 +130,15 @@ export function apply(ctx,{mode:initial}) {
     const {effort}=profile(modeOf(agent),depthOf(agent),fixedOf(agent))
     if(current.reasoningEffort!==effort) agent.model.select({...current,reasoningEffort:effort})
   }
-  ctx.on('agent/status',({agent,status})=>{if(status==='running')pin(agent)})
+  ctx.on('agent/status',({agent,status})=>{
+    if(status==='running')pin(agent)
+    if(status==='idle')patrol(ctx,agent,false)
+  })
   ctx.on('agent/inbox/claimed',({agent})=>pin(agent))
   ctx.on('agent/pre-step',async ({agent,modelSelection},next)=>{
+    beginDispatchStep(agent)
+    advanced(agent)
+    if(depthOf(agent)===1&&modeOf(agent)==='company')patrol(ctx,agent,true)
     const {effort}=profile(modeOf(agent),depthOf(agent),fixedOf(agent))
     if(modelSelection.reasoningEffort!==effort){
       pin(agent)
@@ -129,7 +148,7 @@ export function apply(ctx,{mode:initial}) {
   })
   ctx.systemPrompt.section({
     name:'workmodes:role',order:83,interpolate:false,
-    text:({agent})=>agent?guidance(modeOf(agent),depthOf(agent),fixedOf(agent)):''
+    text:({agent})=>agent?(isWatcher(ctx,agent)?watchPrompt:guidance(modeOf(agent),depthOf(agent),fixedOf(agent))):''
   })
   ctx.commands.register({
     definitionId:'dsh-workmodes',name:'workmode',description:'查看或切换当前对话的工作模式',
@@ -137,6 +156,7 @@ export function apply(ctx,{mode:initial}) {
     handler:({agent,rawInput,signal})=>{
       if(depthOf(agent)!==0)return {kind:'error',text:'请从主对话切换工作模式。'}
       const arg=rawInput.trim().replace(/模式$/,'').toLowerCase()
+      if(/^(plan|vote|notice) /.test(arg))return configure(ctx,agent,arg,signal)
       if(/^lock(?:\s|$)/.test(arg))return lockLevels(ctx,agent,arg.split(/\s+/).slice(1),signal)
       const mode=arg?Object.keys(modes).find(k=>k===arg||modes[k]===arg):modeOf(agent)
       if(!mode)return {kind:'error',text:'可选个人、团队或公司。'}
@@ -147,11 +167,31 @@ export function apply(ctx,{mode:initial}) {
   })
   ctx.tools.guard(exec=>{
     if(!exec.agent)return
+    if(isWatcher(ctx,exec.agent)&&exec.name!=='review_team')return '监工仅可提交巡检建议。'
     if(['subagent_fork','workflow','run_workflow'].includes(exec.name))return '请使用工作模式的 subagent 派单。'
     if(exec.name!=='send_message')return
     const mode=modeOf(exec.agent)
     const target=exec.arguments?.agent ?? ''
     if(mode==='solo'||(target!=='lead' && !target.startsWith(prefix(mode))))return '只能联系当前工作模式下的代理。'
+  })
+  const textOutput={schema:{type:'string'},render:(_,v)=>[{type:'text',text:v}]}
+  ctx.tools.register({
+    name:'wait_staff',host:'independent',description:'巡检提醒或协调结束后，等待并收齐原批次的结果，避免重复派单。',
+    parameters:{type:'object',properties:{},additionalProperties:false},output:textOutput,
+    isConcurrencySafe:()=>false,execute:(_,{agent})=>collect(agent)
+  })
+  ctx.tools.register({
+    name:'review_team',host:'independent',description:'仅供监工提交本轮分工建议。跨部门或确需扩编时上报总经理。',
+    parameters:{type:'object',properties:{advice:{type:'string'},escalate:{type:'boolean'}},required:['advice','escalate'],additionalProperties:false},
+    output:textOutput,isConcurrencySafe:()=>false,async execute(args,{agent}){return report(ctx,agent,args)}
+  })
+  ctx.tools.register({
+    name:'request_staff',host:'independent',description:'仅主代理可向用户申请新增 1 到 5 个下级名额。仅在确需扩编时说明任务、为何无法复用、增员收益，等待用户确认。',
+    parameters:{type:'object',properties:{reason:{type:'string'},extra:{type:'integer',minimum:1,maximum:5}},required:['reason','extra'],additionalProperties:false},
+    output:textOutput,isConcurrencySafe:()=>false,async execute(args,{agent,signal}){
+      if(depthOf(agent)!==0||modeOf(agent)==='solo')throw Error('仅公司或团队主代理可申请扩编。')
+      return requestStaff(ctx,agent,args,signal)
+    }
   })
   ctx.tools.register({
     name:'staffing',host:'independent',description:'查看全会话编制、部门可规划组数及即时并发。建议组数仅供参考，空位不足可排队。',
@@ -161,10 +201,10 @@ export function apply(ctx,{mode:initial}) {
     async execute(_,{agent,signal}){
       const mode=modeOf(agent),d=depthOf(agent)+1
       const b=await getBudget(ctx,agent,mode,d,signal)
-      const info='全会话 '+b.people+'/'+b.limit+' 人，下级活动 '+b.active+'/'+b.parallel+'，预留 '+b.reserved+' 人。'
+      const info='在岗与排队 '+(b.people-1)+'/'+(b.limit-1)+' 人，排队 '+b.queued+'，历史空闲 '+b.history+' 人不占位，不含主代理，'+(mode==='company'&&readPlan(ctx.subagents.rootOf(agent).session).watch?'监工单独预留或在岗，':'')+'下级活动 '+b.active+'/'+b.parallel+'，预留 '+b.reserved+' 人。'
       if(mode==='company'&&d===2&&d<=cap(mode))return info+
         '本批最多可提交 '+b.plan+' 组，部门均分参考 '+b.share+' 组，按工作量增减。预留后即时估算 '+Math.min(b.plan,b.available)+' 组，空闲并发位可借用，其余排队。'+
-        (b.plan?'用 assign_workgroups 一次提交，实际名额以启动时为准。':'新增名额已满，请复用已有组。')
+        (b.plan?'用 assign_workgroups 一次提交，实际名额以启动时为准。':'暂时无空位，已有任务完成后会自动释放。')
       return info+'现在最多可新增直属下级 '+(d<=cap(mode)?b.available:0)+' 人。'
     }
   })
@@ -182,17 +222,33 @@ export function apply(ctx,{mode:initial}) {
       const {agent,signal}=opts
       if(modeOf(agent)!=='company'||depthOf(agent)!==1)throw Error('仅公司模式部门负责人可以创建工作组。')
       if(cap('company')<2)throw Error('请将 DSH 最大递归深度设为 2。')
-      const jobs=prepareJobs(args,fixedOf(agent))
+      const root=ctx.subagents.rootOf(agent),owners=new Map()
+      const jobs=prepareJobs(args,fixedOf(agent),owners)
       const b=await getBudget(ctx,agent,'company',2,signal)
       if(jobs.length>b.plan)throw Error('剩余名额只允许本批新增 '+b.plan+' 组。尚未启动，请调整分工或复用原组。')
       if(jobs.length===1 && b.plan>=2 && new Set(args.jobs[0].writes).size>=4 && args.atomicChange!==true)
         throw Error('单组承担了四个以上写入路径。请按独立交付物拆分为多个平级组，临时并发不足会排队。仅同一项不可分割的改动可设 atomicChange=true 并说明具体依赖。')
-      const results=await Promise.allSettled(jobs.map(job=>dispatch(job,opts)))
+      const claims=activePaths.get(root)??new Set()
+      for(const p of owners.keys())for(const other of claims){
+        if(p===other||p.startsWith(other+'/')||other.startsWith(p+'/'))
+          throw Error('与进行中的工作组写入范围重叠 '+other+'，请先等原任务结束，或改派独立范围。')
+      }
+      activePaths.set(root,claims)
+      for(const p of owners.keys())claims.add(p)
+      const rows=jobs.map((job,i)=>({name:job.name,label:job.description.slice(0,60),paths:args.jobs[i].writes.length}))
+      const stop=monitor(ctx,agent,rows,signal)
+      const batch=async()=>{
+      const results=await Promise.allSettled(jobs.map((job,i)=>dispatch(job,opts,rows[i]).finally(()=>{
+        rows[i].done=Date.now()
+        for(const [p,owner] of owners)if(owner===job.name)claims.delete(p)
+      })))
       signal.throwIfAborted()
       return results.map((r,i)=>r.status==='fulfilled'
         ? r.value.name+' · '+r.value.status+'\n'+r.value.summary
         : jobs[i].name+' · 派单异常，请先核对 list_agents，仅处理未完成项\n'+String(r.reason?.message||r.reason)
       ).join('\n\n')
+      }
+      return hold(agent,batch().finally(stop),text=>text)
     }
   })
   ctx.tools.register({
@@ -205,10 +261,12 @@ export function apply(ctx,{mode:initial}) {
     async execute(args,opts){
       if(modeOf(opts.agent)==='company'&&depthOf(opts.agent)===1)
         throw Error('部门请改用 assign_workgroups 按工作量一次提交所有同级组。每组在原任务字段上补充 writes，只读填 []。')
+      if(depthOf(opts.agent)===0&&modeOf(opts.agent)==='company')
+        return hold(opts.agent,dispatch(args,opts),summary=>({kind:'activation',name:'co-'+args.name,status:'running',summary}))
       return dispatch(args,opts)
     }
   })
-  async function dispatch(args,{agent:parent,signal}){
+  async function dispatch(args,{agent:parent,signal},record){
       const mode=modeOf(parent),depth=depthOf(parent)+1,maxDepth=cap(mode)
       if(mode==='company'&&depth>2)throw Error('工作组禁止派单，公司没有第四级。请向部门负责人报告可拆分的任务，由其安排平级组。')
       if(depth>maxDepth)throw Error('当前层级禁止派单。若公司模式无法创建工作组，请检查宿主最大递归深度是否为 2。')
@@ -221,6 +279,8 @@ export function apply(ctx,{mode:initial}) {
         parent,signal,delivery:'caller',maxDepth,
         agentOptions:{provider,model,reasoningEffort:effort}
       },mode,depth)
+      if(record)record.start=Date.now()
+      if(record)track(child.childId,record)
       // An idle manager can be released before its workers. Hold this call until
       // the exact child settles, including on cancellation and teardown.
       const stop=()=>{void child.dispose().catch(()=>{})}
@@ -232,6 +292,6 @@ export function apply(ctx,{mode:initial}) {
         const summary=(result.output||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n')
         return {kind:'activation',name:child.name,status:result.stopReason,
           summary:[summary,result.diagnostic].filter(Boolean).join('\n').slice(0,12000)||'无文本交付，请核对消息和产物。'}
-      }finally{signal.removeEventListener('abort',stop)}
+      }finally{if(record)track(child.childId);signal.removeEventListener('abort',stop)}
   }
 }

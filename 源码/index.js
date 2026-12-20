@@ -32,7 +32,33 @@ export function reduceMode(state, { type, data }) {
   const mode = data.kind === 'success' && Object.keys(modes).find(k => data.text?.startsWith('工作模式 · '+modes[k]+'模式'))
   return {mode:mode || state.mode, pending:null}
 }
+const shape=z.object({
+  host:z.number().int().positive().nullable(),limit:z.number().int().min(5).max(25),parallel:z.union([z.literal(8),z.literal(10),z.literal(12)]),
+  watch:z.boolean(),ticket:z.object({id:z.string(),reason:z.string(),extra:z.number().int().min(1).max(5),expires:z.number()}).nullable()
+})
+let plans
+export const emptyPlan=()=>({host:null,limit:12,parallel:8,watch:true,ticket:null,pending:[]})
+export const readPlan=session=>plans?.stateOf(session)??emptyPlan()
+export const receipt='鲸队配置 '
+export function foldPlan(state,{type,data}){
+  if(type==='command/run'&&data.name==='workmode'&&/^(plan|vote|notice) /.test(data.args?.trim()??''))
+    return {...state,pending:[...state.pending.slice(-15),data.commandId]}
+  if(type!=='command/done'||!state.pending.includes(data.commandId))return state
+  let next=state
+  const line=/^下级上限 (\d+) 名 · 并发 (\d+) · 宿主 (\d+|默认) · 监工(开启|关闭)$/.exec(data.text??'')
+  if(data.kind==='success'&&line){
+    const parsed=shape.safeParse({limit:+line[1],parallel:+line[2],host:line[3]==='默认'?null:+line[3],watch:line[4]==='开启',ticket:null})
+    if(parsed.success)next=parsed.data
+  }else if(data.kind==='success'&&data.text?.startsWith(receipt)){
+    try{next=shape.parse(JSON.parse(data.text.slice(receipt.length)))}catch{}
+  }
+  return {...next,pending:state.pending.filter(id=>id!==data.commandId)}
+}
 export async function apply(ctx) {
+  plans=await ctx.sessionProjections.register({
+    key:'workmodesPlan',stateVersion:1,stateSchema:shape.extend({pending:z.array(z.string())}),
+    init:emptyPlan,apply:foldPlan,wire:{viewSchema:shape,view:({pending,...s})=>s}
+  })
   settings = await ctx.sessionProjections.register({
     key:'workmodesLevels',stateVersion:1,stateSchema:settingsSchema,
     init:()=>({fixed:null,pending:[]}),apply:foldSettings,

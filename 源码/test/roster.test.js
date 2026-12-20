@@ -1,15 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {budget,startMember} from '../roster.js'
+import {budget,startMember,beginDispatchStep} from '../roster.js'
 import {foldSettings} from '../index.js'
 const dept=(i,activity='running')=>({id:'d'+i,name:'co-d'+i,depth:1,activity})
 const cap={limit:8,running:0}
-test('13 人包含主代理，跨模式休眠成员占用同一编制',()=>{
+test('休眠成员跨模式不占位，重新开工时按并发和编制计算',()=>{
  const roster=Array.from({length:12},(_,i)=>({depth:1,name:'tm-'+i,id:'x'+i,activity:'inactive'}))
- assert.equal(budget(roster,cap,'company',1,'lead').available,0)
- assert.equal(budget(roster,cap,'team',1,'lead').available,0)
- assert.equal(budget(roster.slice(0,11),cap,'company',1,'lead').available,0)
- assert.equal(budget(roster.slice(0,11),cap,'team',1,'lead').available,1)
+ assert.equal(budget(roster,cap,'company',1,'lead').available,4)
+ assert.equal(budget(roster,cap,'team',1,'lead').available,8)
+ assert.equal(budget(roster.slice(0,11),cap,'company',1,'lead').available,4)
+ assert.equal(budget(roster.slice(0,11),cap,'team',1,'lead').available,8)
  assert.equal(budget([],cap,'company',1,'lead').available,4)
  assert.equal(budget([],cap,'team',1,'lead').available,8)
 })
@@ -23,6 +23,7 @@ test('每个部门都能启动首个工作组，先到的部门不能占满其�
 })
 function harness(id,limit=50){
  const parent={id},rows=[]
+ beginDispatchStep(parent)
  let fail=false
  const ctx={subagents:{rootOf:()=>parent,listDescendants:async()=>rows.slice(),
    capacityOf:()=>({limit,running:rows.filter(r=>r.activity==='running').length}),
@@ -39,9 +40,8 @@ function harness(id,limit=50){
 }
 test('20 个请求争抢余量，最终只建 12 个下级，另一会话不受影响',async()=>{
  const a=harness('alpha'),b=harness('beta')
- const jobs=Array.from({length:20},(_,i)=>a.start('tm-'+i))
- const other=await b.start('tm-only')
- const results=await Promise.allSettled(jobs)
+ const jobs=Array.from({length:20},(_,i)=>a.start('tm-'+i).then(child=>{setTimeout(child.finish,10);return child}))
+ const [other,results]=await Promise.all([b.start('tm-only'),Promise.allSettled(jobs)])
  assert.equal(a.rows.length,12)
  assert.equal(results.filter(x=>x.status==='rejected').length,8)
  assert.equal(b.rows.length,1)
